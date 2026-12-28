@@ -3,36 +3,26 @@ package catalog
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 )
 
-type Revival struct {
-	Name      string   `json:"name"`
-	Host      string   `json:"host"`
-	Port      int      `json:"port"`
-	Protocols []string `json:"protocols"`
+type Zone struct {
+	Suffix   string `json:"suffix"`
+	Upstream string `json:"upstream"`
 }
 
-type Game struct {
-	Serial    string   `json:"serial"`
-	Title     string   `json:"title"`
-	Region    string   `json:"region"`
-	Protocol  string   `json:"protocol"`
-	Hostnames []string `json:"hostnames"`
-	Revival   string   `json:"revival"`
-	Notes     string   `json:"notes"`
+type Profile struct {
+	Zones []Zone `json:"zones"`
 }
 
 type file struct {
-	Revivals []Revival `json:"revivals"`
-	Games    []Game    `json:"games"`
+	Profiles map[string]Profile `json:"profiles"`
 }
 
 type Catalog struct {
-	revivals     map[string]Revival
-	byHostname   map[string]Game
-	bySerial     map[string]Game
+	profiles map[string]Profile
 }
 
 func Load(path string) (*Catalog, error) {
@@ -45,51 +35,66 @@ func Load(path string) (*Catalog, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("catalog: %w", err)
 	}
-
-	c := &Catalog{
-		revivals:   make(map[string]Revival, len(f.Revivals)),
-		byHostname: make(map[string]Game),
-		bySerial:   make(map[string]Game, len(f.Games)),
+	if len(f.Profiles) == 0 {
+		return nil, fmt.Errorf("catalog: no profiles defined")
 	}
 
-	for _, r := range f.Revivals {
-		if r.Name == "" || r.Host == "" || r.Port < 1 || r.Port > 65535 {
-			return nil, fmt.Errorf("catalog: invalid revival entry %q", r.Name)
+	c := &Catalog{profiles: make(map[string]Profile, len(f.Profiles))}
+	for name, p := range f.Profiles {
+		if name == "" {
+			return nil, fmt.Errorf("catalog: profile with empty name")
 		}
-		c.revivals[r.Name] = r
+		if len(p.Zones) == 0 {
+			return nil, fmt.Errorf("catalog: profile %q has no zones", name)
+		}
+		for i, z := range p.Zones {
+			z.Suffix = Normalize(z.Suffix)
+			if z.Suffix == "" {
+				return nil, fmt.Errorf("catalog: profile %q zone %d has empty suffix", name, i)
+			}
+			host, port, err := net.SplitHostPort(z.Upstream)
+			if err != nil || host == "" || port == "" {
+				return nil, fmt.Errorf("catalog: profile %q zone %q has invalid upstream %q", name, z.Suffix, z.Upstream)
+			}
+			p.Zones[i] = z
+		}
+		c.profiles[name] = p
 	}
-
-	for _, g := range f.Games {
-		if g.Serial == "" {
-			return nil, fmt.Errorf("catalog: game %q has no serial", g.Title)
-		}
-		if _, ok := c.revivals[g.Revival]; !ok {
-			return nil, fmt.Errorf("catalog: game %q references unknown revival %q", g.Serial, g.Revival)
-		}
-		c.bySerial[g.Serial] = g
-		for _, h := range g.Hostnames {
-			c.byHostname[normalize(h)] = g
-		}
-	}
-
 	return c, nil
 }
 
-func normalize(h string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+func (c *Catalog) Profile(name string) (Profile, bool) {
+	p, ok := c.profiles[name]
+	return p, ok
 }
 
-func (c *Catalog) RevivalByName(name string) (Revival, bool) {
-	r, ok := c.revivals[name]
-	return r, ok
+func (c *Catalog) ProfileNames() []string {
+	names := make([]string, 0, len(c.profiles))
+	for n := range c.profiles {
+		names = append(names, n)
+	}
+	return names
 }
 
-func (c *Catalog) GameByHostname(hostname string) (Game, bool) {
-	g, ok := c.byHostname[normalize(hostname)]
-	return g, ok
+func Normalize(name string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
 }
 
-func (c *Catalog) GameBySerial(serial string) (Game, bool) {
-	g, ok := c.bySerial[serial]
-	return g, ok
+func (p Profile) UpstreamFor(name string) (string, bool) {
+	normalized := Normalize(name)
+	best := ""
+	bestLen := -1
+	for _, z := range p.Zones {
+		if z.Suffix == normalized {
+			return z.Upstream, true
+		}
+		if strings.HasSuffix(normalized, "."+z.Suffix) && len(z.Suffix) > bestLen {
+			best = z.Upstream
+			bestLen = len(z.Suffix)
+		}
+	}
+	if bestLen >= 0 {
+		return best, true
+	}
+	return "", false
 }

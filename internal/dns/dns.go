@@ -5,127 +5,259 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"psog/internal/catalog"
-	"psog/internal/config"
 )
 
-const (
-	qtypeA    = 1
-	qtypeANY  = 255
-	recordTTL = 60
-)
+type Options struct {
+	Profile   string
+	Address   string
+	Zones     []catalog.Zone
+	Fallback  string
+	Timeout   time.Duration
+	CacheTTL  time.Duration
+	CacheSize int
+}
 
 type Server struct {
-	cfg      config.DNS
-	catalog  *catalog.Catalog
-	conn     *net.UDPConn
-	upstream *net.UDPAddr
+	opts    Options
+	profile catalog.Profile
+	udp     *net.UDPConn
+	tcp     net.Listener
+	cache   *cache
+	closeCh chan struct{}
+	once    sync.Once
 }
 
-func New(cfg config.DNS, cat *catalog.Catalog) (*Server, error) {
-	ip := net.ParseIP(cfg.AnswerIP).To4()
-	if ip == nil {
-		return nil, fmt.Errorf("dns: answer_ip %q is not IPv4", cfg.AnswerIP)
+func New(opts Options) (*Server, error) {
+	if opts.Timeout <= 0 {
+		return nil, errors.New("dns: timeout must be positive")
 	}
-
-	upstream, err := net.ResolveUDPAddr("udp", cfg.Upstream)
-	if err != nil {
-		return nil, fmt.Errorf("dns: upstream %q: %w", cfg.Upstream, err)
-	}
-
-	addr := &net.UDPAddr{IP: net.ParseIP(cfg.Listen), Port: cfg.Port}
-	conn, err := net.ListenUDP("udp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("dns: listen on %s:%d: %w", cfg.Listen, cfg.Port, err)
-	}
-
-	return &Server{cfg: cfg, catalog: cat, conn: conn, upstream: upstream}, nil
+	return &Server{
+		opts:    opts,
+		profile: catalog.Profile{Zones: opts.Zones},
+		cache:   newCache(opts.CacheTTL, opts.CacheSize),
+		closeCh: make(chan struct{}),
+	}, nil
 }
 
-func (s *Server) Start() {
-	go s.serve()
+func (s *Server) Start() error {
+	udpAddr, err := net.ResolveUDPAddr("udp", s.opts.Address)
+	if err != nil {
+		return fmt.Errorf("dns: %s: %w", s.opts.Address, err)
+	}
+	udp, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return fmt.Errorf("dns: udp %s: %w", s.opts.Address, err)
+	}
+	local := udp.LocalAddr().(*net.UDPAddr)
+	tcp, err := net.Listen("tcp", local.String())
+	if err != nil {
+		udp.Close()
+		return fmt.Errorf("dns: tcp %s: %w", s.opts.Address, err)
+	}
+	s.udp = udp
+	s.tcp = tcp
+	go s.serveUDP()
+	go s.serveTCP()
+	return nil
 }
 
 func (s *Server) Addr() string {
-	return s.conn.LocalAddr().String()
+	if s.udp != nil {
+		return s.udp.LocalAddr().String()
+	}
+	return s.opts.Address
 }
 
 func (s *Server) Close() error {
-	return s.conn.Close()
+	var err error
+	s.once.Do(func() {
+		close(s.closeCh)
+		if s.udp != nil {
+			err = s.udp.Close()
+		}
+		if s.tcp != nil {
+			s.tcp.Close()
+		}
+	})
+	return err
 }
 
-func (s *Server) serve() {
-	buf := make([]byte, 4096)
+func (s *Server) serveUDP() {
+	buf := make([]byte, 65535)
 	for {
-		n, client, err := s.conn.ReadFromUDP(buf)
+		n, client, err := s.udp.ReadFromUDP(buf)
 		if err != nil {
 			return
 		}
-		packet := make([]byte, n)
-		copy(packet, buf[:n])
-		go s.handle(packet, client)
+		query := make([]byte, n)
+		copy(query, buf[:n])
+		go func() {
+			if resp := s.handle(query); resp != nil {
+				s.udp.WriteToUDP(resp, client)
+			}
+		}()
 	}
 }
 
-func (s *Server) handle(query []byte, client *net.UDPAddr) {
-	question, qname, qtype, err := parseQuestion(query)
-	if err != nil {
-		return
+func (s *Server) serveTCP() {
+	for {
+		conn, err := s.tcp.Accept()
+		if err != nil {
+			return
+		}
+		go s.handleTCP(conn)
 	}
-
-	if qtype != qtypeA && qtype != qtypeANY {
-		s.forward(query, client)
-		return
-	}
-
-	if _, ok := s.catalog.GameByHostname(qname); !ok {
-		s.forward(query, client)
-		return
-	}
-
-	s.conn.WriteToUDP(aResponse(query, question, net.ParseIP(s.cfg.AnswerIP).To4()), client)
 }
 
-func (s *Server) forward(query []byte, client *net.UDPAddr) {
-	up, err := net.DialUDP("udp", nil, s.upstream)
-	if err != nil {
+func (s *Server) handleTCP(conn net.Conn) {
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(s.opts.Timeout))
+	lenBuf := make([]byte, 2)
+	if _, err := readFull(conn, lenBuf); err != nil {
 		return
 	}
-	defer up.Close()
-
-	up.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := up.Write(query); err != nil {
+	query := make([]byte, binary.BigEndian.Uint16(lenBuf))
+	if _, err := readFull(conn, query); err != nil {
 		return
 	}
-
-	buf := make([]byte, 4096)
-	n, err := up.Read(buf)
-	if err != nil {
+	resp := s.handle(query)
+	if resp == nil {
 		return
 	}
-	s.conn.WriteToUDP(buf[:n], client)
+	out := make([]byte, 2+len(resp))
+	binary.BigEndian.PutUint16(out, uint16(len(resp)))
+	copy(out[2:], resp)
+	conn.Write(out)
 }
 
-func parseQuestion(packet []byte) (question []byte, name string, qtype uint16, err error) {
+func readFull(conn net.Conn, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := conn.Read(buf[total:])
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func (s *Server) handle(query []byte) []byte {
+	name, qtype, _, err := parseQuestion(query)
+	if err != nil {
+		return nil
+	}
+
+	upstream, ok := s.profile.UpstreamFor(name)
+	if !ok {
+		upstream = s.opts.Fallback
+	}
+
+	cacheable := binary.BigEndian.Uint16(query[4:6]) == 1
+	key := ""
+	if cacheable {
+		key = s.opts.Profile + "\x00" + NormalizeKey(name) + "\x00" + strconv.Itoa(int(qtype))
+		if resp, ok := s.cache.get(key); ok {
+			out := make([]byte, len(resp))
+			copy(out, resp)
+			copy(out[:2], query[:2])
+			return out
+		}
+	}
+
+	resp, err := forward(upstream, query, s.opts.Timeout)
+	if err != nil {
+		return nil
+	}
+	if cacheable {
+		s.cache.set(key, resp)
+	}
+	return resp
+}
+
+func NormalizeKey(name string) string {
+	return catalog.Normalize(name)
+}
+
+func forward(addr string, query []byte, timeout time.Duration) ([]byte, error) {
+	resp, err := forwardUDP(addr, query, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if len(resp) >= 4 && resp[2]&0x02 != 0 {
+		if tcpResp, tcpErr := forwardTCP(addr, query, timeout); tcpErr == nil {
+			return tcpResp, nil
+		}
+	}
+	return resp, nil
+}
+
+func forwardUDP(addr string, query []byte, timeout time.Duration) ([]byte, error) {
+	conn, err := net.Dial("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 65535)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	resp := make([]byte, n)
+	copy(resp, buf[:n])
+	return resp, nil
+}
+
+func forwardTCP(addr string, query []byte, timeout time.Duration) ([]byte, error) {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	out := make([]byte, 2+len(query))
+	binary.BigEndian.PutUint16(out, uint16(len(query)))
+	copy(out[2:], query)
+	if _, err := conn.Write(out); err != nil {
+		return nil, err
+	}
+	lenBuf := make([]byte, 2)
+	if _, err := readFull(conn, lenBuf); err != nil {
+		return nil, err
+	}
+	resp := make([]byte, binary.BigEndian.Uint16(lenBuf))
+	if _, err := readFull(conn, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func parseQuestion(packet []byte) (name string, qtype uint16, end int, err error) {
 	if len(packet) < 12 {
-		return nil, "", 0, errors.New("dns: packet shorter than header")
+		return "", 0, 0, errors.New("dns: packet shorter than header")
 	}
 	if binary.BigEndian.Uint16(packet[4:6]) == 0 {
-		return nil, "", 0, errors.New("dns: no question")
+		return "", 0, 0, errors.New("dns: no question")
 	}
-
-	name, end, err := readName(packet, 12)
+	name, end, err = readName(packet, 12)
 	if err != nil {
-		return nil, "", 0, err
+		return "", 0, 0, err
 	}
 	if end+4 > len(packet) {
-		return nil, "", 0, errors.New("dns: truncated question")
+		return "", 0, 0, errors.New("dns: truncated question")
 	}
-
 	qtype = binary.BigEndian.Uint16(packet[end : end+2])
-	return packet[12 : end+4], name, qtype, nil
+	return name, qtype, end + 4, nil
 }
 
 func readName(packet []byte, offset int) (string, int, error) {
@@ -169,38 +301,5 @@ func readName(packet []byte, offset int) (string, int, error) {
 		offset += length
 	}
 
-	return joinLabels(labels), next, nil
-}
-
-func joinLabels(labels []string) string {
-	out := ""
-	for i, l := range labels {
-		if i > 0 {
-			out += "."
-		}
-		out += l
-	}
-	return out
-}
-
-func aResponse(query, question []byte, ip net.IP) []byte {
-	out := make([]byte, 0, 12+len(question)+16)
-	id := query[:2]
-
-	out = append(out, id...)
-	out = append(out, 0x81, 0x80) // response, recursion available, no error
-	out = append(out, 0x00, 0x01) // one question
-	out = append(out, 0x00, 0x01) // one answer
-	out = append(out, 0x00, 0x00) // no authority
-	out = append(out, 0x00, 0x00) // no additional
-	out = append(out, question...)
-
-	out = append(out, 0xC0, 0x0C)       // name pointer to question
-	out = append(out, 0x00, 0x01)       // type A
-	out = append(out, 0x00, 0x01)       // class IN
-	out = append(out, 0x00, 0x00, 0x00, byte(recordTTL)) // ttl
-	out = append(out, 0x00, 0x04)       // rdlength
-	out = append(out, ip.To4()...)
-
-	return out
+	return strings.Join(labels, "."), next, nil
 }

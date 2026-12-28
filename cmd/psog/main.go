@@ -11,7 +11,6 @@ import (
 	"psog/internal/catalog"
 	"psog/internal/config"
 	"psog/internal/dns"
-	"psog/internal/proxy"
 )
 
 func main() {
@@ -35,30 +34,37 @@ func run(configPath string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	dnsServer, err := dns.New(cfg.DNS, cat)
-	if err != nil {
-		return err
-	}
-	dnsServer.Start()
-	fmt.Fprintf(os.Stderr, "psog: dns listening on %s (answering %s for catalog games)\n", dnsServer.Addr(), cfg.DNS.AnswerIP)
-	defer dnsServer.Close()
-
-	var proxyServer *proxy.Proxy
-	if cfg.Proxy.Revival != "" {
-		proxyServer, err = proxy.New(cfg.Proxy, cat)
+	servers := make([]*dns.Server, 0, len(cfg.Listeners))
+	for _, l := range cfg.Listeners {
+		profile, ok := cat.Profile(l.Profile)
+		if !ok {
+			return fmt.Errorf("config: listener profile %q not found in catalog (available: %v)", l.Profile, cat.ProfileNames())
+		}
+		server, err := dns.New(dns.Options{
+			Profile:   l.Profile,
+			Address:   l.Address,
+			Zones:     profile.Zones,
+			Fallback:  cfg.Fallback,
+			Timeout:   cfg.TimeoutDuration(),
+			CacheTTL:  cfg.CacheTTLDuration(),
+			CacheSize: cfg.CacheSize,
+		})
 		if err != nil {
 			return err
 		}
-		if err := proxyServer.Start(); err != nil {
+		if err := server.Start(); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "psog: proxy listening on %s (revival %s)\n", proxyServer.Addr(), cfg.Proxy.Revival)
-		defer proxyServer.Close()
+		servers = append(servers, server)
+		fmt.Fprintf(os.Stderr, "psog: profile %q listening on %s (%d zones, fallback %s)\n", l.Profile, server.Addr(), len(profile.Zones), cfg.Fallback)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	<-ctx.Done()
+
+	for _, s := range servers {
+		s.Close()
+	}
 	return nil
 }
