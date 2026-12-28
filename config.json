@@ -1,0 +1,14 @@
+{
+  "catalog": "catalog/games.json",
+  "dns": {
+    "listen": "0.0.0.0",
+    "port": 53,
+    "answer_ip": "127.0.0.1",
+    "upstream": "1.1.1.1:53"
+  },
+  "proxy": {
+    "listen": "0.0.0.0",
+    "port": 10000,
+    "revival": ""
+  }
+}
