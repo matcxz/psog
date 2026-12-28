@@ -5,25 +5,22 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"time"
 )
 
-type DNS struct {
-	Listen   string `json:"listen"`
-	Port     int    `json:"port"`
-	AnswerIP string `json:"answer_ip"`
-	Upstream string `json:"upstream"`
-}
-
-type Proxy struct {
-	Listen  string `json:"listen"`
-	Port    int    `json:"port"`
-	Revival string `json:"revival"`
+type Listener struct {
+	Profile string `json:"profile"`
+	Address string `json:"address"`
 }
 
 type Config struct {
-	Catalog string `json:"catalog"`
-	DNS     DNS    `json:"dns"`
-	Proxy   Proxy  `json:"proxy"`
+	Catalog   string     `json:"catalog"`
+	Listeners []Listener `json:"listeners"`
+	Fallback  string     `json:"fallback_upstream"`
+	Timeout   int        `json:"timeout_ms"`
+	CacheTTL  int        `json:"cache_ttl_seconds"`
+	CacheSize int        `json:"cache_size"`
 }
 
 func Load(path string) (*Config, error) {
@@ -36,39 +33,59 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
-
 	cfg.defaults()
 
-	if net.ParseIP(cfg.DNS.AnswerIP).To4() == nil {
-		return nil, fmt.Errorf("config: invalid dns.answer_ip %q (must be IPv4)", cfg.DNS.AnswerIP)
-	}
-	if cfg.DNS.Port < 1 || cfg.DNS.Port > 65535 {
-		return nil, fmt.Errorf("config: invalid dns.port %d", cfg.DNS.Port)
+	if !filepath.IsAbs(cfg.Catalog) {
+		cfg.Catalog = filepath.Join(filepath.Dir(path), cfg.Catalog)
 	}
 
+	if err := validateAddr(cfg.Fallback); err != nil {
+		return nil, fmt.Errorf("config: fallback_upstream: %w", err)
+	}
+	if len(cfg.Listeners) == 0 {
+		return nil, fmt.Errorf("config: no listeners defined")
+	}
+	for i, l := range cfg.Listeners {
+		if l.Profile == "" {
+			return nil, fmt.Errorf("config: listener %d has no profile", i)
+		}
+		if err := validateAddr(l.Address); err != nil {
+			return nil, fmt.Errorf("config: listener %q: %w", l.Profile, err)
+		}
+	}
 	return &cfg, nil
 }
 
 func (c *Config) defaults() {
 	if c.Catalog == "" {
-		c.Catalog = "catalog/games.json"
+		c.Catalog = "catalog/catalog.json"
 	}
-	if c.DNS.Listen == "" {
-		c.DNS.Listen = "0.0.0.0"
+	if c.Fallback == "" {
+		c.Fallback = "1.1.1.1:53"
 	}
-	if c.DNS.Port == 0 {
-		c.DNS.Port = 53
+	if c.Timeout <= 0 {
+		c.Timeout = 3000
 	}
-	if c.DNS.AnswerIP == "" {
-		c.DNS.AnswerIP = "127.0.0.1"
+	if c.CacheTTL <= 0 {
+		c.CacheTTL = 60
 	}
-	if c.DNS.Upstream == "" {
-		c.DNS.Upstream = "1.1.1.1:53"
+	if c.CacheSize <= 0 {
+		c.CacheSize = 4096
 	}
-	if c.Proxy.Listen == "" {
-		c.Proxy.Listen = "0.0.0.0"
+}
+
+func (c *Config) TimeoutDuration() time.Duration {
+	return time.Duration(c.Timeout) * time.Millisecond
+}
+
+func (c *Config) CacheTTLDuration() time.Duration {
+	return time.Duration(c.CacheTTL) * time.Second
+}
+
+func validateAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" {
+		return fmt.Errorf("invalid address %q (want host:port)", addr)
 	}
-	if c.Proxy.Port == 0 {
-		c.Proxy.Port = 10000
-	}
+	return nil
 }

@@ -1,0 +1,28 @@
+{
+  "profiles": {
+    "default": {
+      "zones": [
+        { "suffix": "dnas.playstation.org", "upstream": "67.222.156.250:53" },
+        { "suffix": "gamespy.com", "upstream": "67.222.156.250:53" },
+        { "suffix": "gamespy.net", "upstream": "67.222.156.250:53" }
+      ]
+    },
+    "psrewired": {
+      "zones": [
+        { "suffix": "dnas.playstation.org", "upstream": "67.222.156.250:53" },
+        { "suffix": "gamespy.com", "upstream": "67.222.156.250:53" },
+        { "suffix": "gamespy.net", "upstream": "67.222.156.250:53" }
+      ]
+    },
+    "countryclub": {
+      "zones": [
+        { "suffix": "dnas.playstation.org", "upstream": "5.78.28.111:53" }
+      ]
+    },
+    "horizon": {
+      "zones": [
+        { "suffix": "dnas.playstation.org", "upstream": "54.184.25.42:53" }
+      ]
+    }
+  }
+}
